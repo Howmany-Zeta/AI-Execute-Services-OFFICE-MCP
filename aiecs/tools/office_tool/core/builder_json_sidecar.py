@@ -33,8 +33,31 @@ _S_T = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
 _PRESENTATION_EXTS = frozenset({"pptx", "ppt", "odp"})
 _SPREADSHEET_EXTS = frozenset({"xlsx", "xls", "ods"})
 _SIDECAR_JSON_KEYS = frozenset(
-    {"pages", "slides", "layouts", "sheets", "document", "body", "extract_error"}
+    {"pages", "slides", "layouts", "sheets", "document", "body", "sections", "extract_error"}
 )
+_SIDECAR_UTF8_HEX_JS = """function _sidecarUtf8Hex(s) {
+  var hex = '';
+  for (var i = 0; i < s.length; i++) {
+    var code = s.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {
+      var lo = s.charCodeAt(i + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        code = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
+        i++;
+      }
+    }
+    var bytes;
+    if (code <= 0x7F) bytes = [code];
+    else if (code <= 0x7FF) bytes = [0xC0 | (code >> 6), 0x80 | (code & 0x3F)];
+    else if (code <= 0xFFFF) bytes = [0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)];
+    else bytes = [0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)];
+    for (var b = 0; b < bytes.length; b++) {
+      var hh = bytes[b].toString(16);
+      hex += (hh.length < 2 ? '0' : '') + hh;
+    }
+  }
+  return hex;
+}"""
 
 
 def _xml_plain_text(xml: bytes, tag: str) -> str:
@@ -153,6 +176,9 @@ def _parse_sidecar_json_text(text: str) -> dict:
                 last_error = e
                 idx = start + 1
         if last_good is not None:
+            sections = last_good.get("sections")
+            if "sections" in last_good and not isinstance(sections, list):
+                raise json.JSONDecodeError("Invalid sidecar sections", cleaned, 0)
             return last_good
     if last_error is not None:
         raise last_error
@@ -216,29 +242,7 @@ def build_sidecar_extract_script(
     if ext in _PRESENTATION_EXTS:
         lines.extend(
             [
-                "function _sidecarUtf8Hex(s) {",
-                "  var hex = '';",
-                "  for (var i = 0; i < s.length; i++) {",
-                "    var code = s.charCodeAt(i);",
-                "    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {",
-                "      var lo = s.charCodeAt(i + 1);",
-                "      if (lo >= 0xDC00 && lo <= 0xDFFF) {",
-                "        code = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);",
-                "        i++;",
-                "      }",
-                "    }",
-                "    var bytes;",
-                "    if (code <= 0x7F) bytes = [code];",
-                "    else if (code <= 0x7FF) bytes = [0xC0 | (code >> 6), 0x80 | (code & 0x3F)];",
-                "    else if (code <= 0xFFFF) bytes = [0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)];",
-                "    else bytes = [0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)];",
-                "    for (var b = 0; b < bytes.length; b++) {",
-                "      var hh = bytes[b].toString(16);",
-                "      hex += (hh.length < 2 ? '0' : '') + hh;",
-                "    }",
-                "  }",
-                "  return hex;",
-                "}",
+                _SIDECAR_UTF8_HEX_JS,
                 f'var sidecarPayload = "{SIDECAR_MARK_START}" + _sidecarUtf8Hex(jsonStr) + "{SIDECAR_MARK_END}";',
                 "var sidecarPres = Api.GetPresentation();",
                 "var sidecarSlide = sidecarPres && sidecarPres.GetSlideByIndex ? sidecarPres.GetSlideByIndex(0) : null;",
@@ -276,29 +280,7 @@ def build_sidecar_extract_script(
     if ext in _SPREADSHEET_EXTS:
         lines.extend(
             [
-                "function _sidecarUtf8Hex(s) {",
-                "  var hex = '';",
-                "  for (var i = 0; i < s.length; i++) {",
-                "    var code = s.charCodeAt(i);",
-                "    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {",
-                "      var lo = s.charCodeAt(i + 1);",
-                "      if (lo >= 0xDC00 && lo <= 0xDFFF) {",
-                "        code = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);",
-                "        i++;",
-                "      }",
-                "    }",
-                "    var bytes;",
-                "    if (code <= 0x7F) bytes = [code];",
-                "    else if (code <= 0x7FF) bytes = [0xC0 | (code >> 6), 0x80 | (code & 0x3F)];",
-                "    else if (code <= 0xFFFF) bytes = [0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)];",
-                "    else bytes = [0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F)];",
-                "    for (var b = 0; b < bytes.length; b++) {",
-                "      var hh = bytes[b].toString(16);",
-                "      hex += (hh.length < 2 ? '0' : '') + hh;",
-                "    }",
-                "  }",
-                "  return hex;",
-                "}",
+                _SIDECAR_UTF8_HEX_JS,
                 f'var sidecarPayload = "{SIDECAR_MARK_START}" + _sidecarUtf8Hex(jsonStr) + "{SIDECAR_MARK_END}";',
                 "var sidecarCount = 0;",
                 "if (typeof Api.GetSheetsCount === 'function') {",
@@ -334,12 +316,18 @@ def build_sidecar_extract_script(
         return "\n".join(lines)
     lines.extend(
         [
-            'builder.CreateFile("txt");',
+            _SIDECAR_UTF8_HEX_JS,
+            f'var sidecarPayload = "{SIDECAR_MARK_START}" + _sidecarUtf8Hex(jsonStr) + "{SIDECAR_MARK_END}";',
             "var sidecarDoc = Api.GetDocument();",
-            "var sidecarPara = sidecarDoc.GetElement ? sidecarDoc.GetElement(0) : null;",
-            "if (!sidecarPara) { sidecarPara = Api.CreateParagraph(); if (sidecarDoc.Push) { sidecarDoc.Push(sidecarPara); } }",
-            "sidecarPara.AddText(jsonStr);",
-            save_file("txt", SIDECAR_FILENAME),
+            "var sidecarPara = Api.CreateParagraph();",
+            "if (sidecarDoc && sidecarDoc.Push) { sidecarDoc.Push(sidecarPara); }",
+            "if (sidecarPara && sidecarPara.AddText) {",
+            "  var _chunk = 4000;",
+            "  for (var ci = 0; ci < sidecarPayload.length; ci += _chunk) {",
+            "    sidecarPara.AddText(sidecarPayload.substring(ci, ci + _chunk));",
+            "  }",
+            "}",
+            save_file("docx", SIDECAR_DOCX_FILENAME),
             close_file(),
         ]
     )

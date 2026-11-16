@@ -31,7 +31,6 @@ from aiecs.tools.office_tool.core.coarse_parsers import (
 from aiecs.tools.office_tool.core.errors import err, ok
 from aiecs.tools.office_tool.core.read_markdown import (
     READ_NOTE,
-    MdBlock,
     MdPage,
     apply_page_slice,
     assemble_markdown,
@@ -44,7 +43,10 @@ from aiecs.tools.office_tool.core.read_markdown import (
     word_elements_to_pages,
 )
 from aiecs.tools.office_tool.core.read_media import (
+    apply_events_to_pages,
+    bind_media_names,
     collect_package_media,
+    filter_media_for_range,
     public_media,
     realize_media,
 )
@@ -184,10 +186,6 @@ def _presentation_pages(raw: dict[str, Any]) -> list[MdPage]:
             kind = shape_kind(shape)
             text = _shape_text(shape, kind)
             if kind == "picture":
-                alt = sanitize_visible(text) or "image"
-                block = element_to_block({"type": "image", "alt": alt, "text": alt})
-                if block:
-                    blocks.append(block)
                 continue
             if kind == "other" and (shape.get("is_table") or str(shape.get("class_type") or "") == "table"):
                 rows = shape.get("rows")
@@ -204,69 +202,6 @@ def _presentation_pages(raw: dict[str, Any]) -> list[MdPage]:
                 blocks.append(block)
         pages.append(MdPage(page=page_no, blocks=blocks))
     return pages or [MdPage(page=1, blocks=[])]
-
-
-def sanitize_visible(text: str | None) -> str:
-    from aiecs.tools.office_tool.core.text_sanitize import sanitize_text
-
-    return sanitize_text(text, trim_edges=True)
-
-
-def _media_target(item) -> str | None:
-    return item.name if getattr(item, "staged", True) else None
-
-
-def _attach_media(pages: list[MdPage], items) -> None:
-    queue = list(items)
-    for page in pages:
-        for block in page.blocks:
-            if block.type != "image":
-                continue
-            if not queue:
-                block.media_name = None
-                continue
-            item = queue.pop(0)
-            block.media_name = _media_target(item)
-            block.alt = block.alt or item.alt
-        leftover = [item for item in list(queue) if item.page == page.page]
-        for item in leftover:
-            page.blocks.append(MdBlock(type="image", alt=item.alt, media_name=_media_target(item)))
-            queue.remove(item)
-    if queue and pages:
-        for item in queue:
-            pages[-1].blocks.append(MdBlock(type="image", alt=item.alt, media_name=_media_target(item)))
-
-
-def _apply_skipped_media(pages: list[MdPage], candidates) -> None:
-    fail_alts = [
-        sanitize_visible(c.alt) or c.kind
-        for c in candidates
-        if getattr(c, "skipped_reason", None) == "convert_fail"
-    ]
-    overflow_alts = [
-        sanitize_visible(c.alt) or c.kind
-        for c in candidates
-        if getattr(c, "skipped_reason", None) == "overflow"
-    ]
-    unpaired = 0
-    if fail_alts:
-        for page in pages:
-            rewritten: list[MdBlock] = []
-            for block in page.blocks:
-                if block.type == "image" and not block.media_name and fail_alts:
-                    rewritten.append(MdBlock(type="paragraph", text=fail_alts.pop(0)))
-                else:
-                    rewritten.append(block)
-            page.blocks = rewritten
-        if fail_alts and pages:
-            for alt in fail_alts:
-                pages[-1].blocks.append(MdBlock(type="paragraph", text=alt))
-    for page in pages:
-        unpaired += sum(1 for block in page.blocks if block.type == "image" and not block.media_name)
-    extras = overflow_alts[unpaired:]
-    if extras and pages:
-        for alt in extras:
-            pages[-1].blocks.append(MdBlock(type="image", alt=alt, media_name=None))
 
 
 async def read_document_markdown(
@@ -321,6 +256,7 @@ async def read_document_markdown(
     conversion_output_type = ""
     pages: list[MdPage] = []
     title = ""
+    parsed: dict[str, Any] | None = None
 
     if ext in STRUCTURED_BUILDER_WORD_EXTS:
         parsed, sidecar_err = await read_sidecar_json(
@@ -412,7 +348,10 @@ async def read_document_markdown(
 
     media_items = []
     if data and ext in MEDIA_EXTS:
-        candidates = collect_package_media(data, ext)
+        candidates, media_warnings, events = collect_package_media(data, ext, sidecar=parsed)
+        warnings.extend(media_warnings)
+        candidates, events = filter_media_for_range(candidates, events, parsed_opts["page_range"])
+        pages = apply_events_to_pages(pages, events, ext)
         stable = hashlib.sha256(data).hexdigest()[:4]
         media_items, media_warnings = await realize_media(
             candidates,
@@ -423,8 +362,7 @@ async def read_document_markdown(
             client=client,
         )
         warnings.extend(media_warnings)
-        _attach_media(pages, media_items)
-        _apply_skipped_media(pages, candidates)
+        bind_media_names(pages, media_items)
 
     markdown = assemble_markdown(pages, "outline" if fmt == "outline" else "markdown")
     markdown, truncated = truncate_output(markdown, cfg.max_output_bytes)
@@ -451,7 +389,8 @@ async def read_document_markdown(
         with zipfile.ZipFile(buf, "w") as zf:
             zf.writestr("document.md", markdown)
             for item in media_items:
-                zf.writestr(f"media/{item.name}", item.data)
+                if item.data:
+                    zf.writestr(f"media/{item.name}", item.data)
         return ok(
             content_base64=base64.b64encode(buf.getvalue()).decode("ascii"),
             content_type="application/zip",

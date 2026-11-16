@@ -26,6 +26,8 @@ def test_extract_script_walks_objects_not_tojson():
     assert '"default"' in body
     assert "GetAllFootnotes" in body
     assert "doc.ToJSON" not in body
+    assert 'class: "image"' not in body
+    assert 'return { class: "image"' not in body
 
 
 def test_no_page_breaks_all_page_one():
@@ -325,6 +327,17 @@ def test_empty_heading_omitted_but_page_breaks_count():
     assert elements[0]["page"] == 1
     assert elements[1]["page"] == 2
     assert all(el["type"] != "heading" for el in elements)
+
+
+def test_image_without_rel_id_is_ignored():
+    raw = {"sections": [_section([
+        _para(text="before"),
+        {"class": "image", "alt": "photo", "text": "photo", "page_breaks": 0},
+        _para(text="after"),
+    ])]}
+    elements = normalize_word_structured(raw)["elements"]
+    assert [el["text"] for el in elements] == ["before", "after"]
+    assert all(el.get("type") != "image" for el in elements)
 
 
 def test_nul_only_run_and_body_are_omitted():

@@ -76,7 +76,7 @@ def test_kind_precedence_picture_and_group_beat_textbox():
     assert shape_kind(_shape(unexpanded_group=True, is_textbox=True)) == "group"
     assert shape_kind(_shape(is_textbox=True, text="")) == "textbox"
     assert shape_kind(_shape(text="can type here")) == "shape"
-    assert shape_kind(_shape(is_chart=True, is_textbox=True)) == "other"
+    assert shape_kind(_shape(is_chart=True, is_textbox=True)) == "chart"
 
 
 def test_group_flatten_parent_not_numbered():

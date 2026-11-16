@@ -1,7 +1,9 @@
 """Unit tests for the office_read_document Markdown projector."""
 
 from aiecs.tools.office_tool.core.read_markdown import (
+    MdBlock,
     assemble_markdown,
+    block_to_md,
     markdown_to_plain,
     sheet_pages,
     truncate_output,
@@ -128,6 +130,24 @@ def test_plain_strips_markers():
     assert "#" not in plain
     assert "Title" in plain
     assert "item" in plain
+
+
+def test_image_block_without_media_name_is_empty_and_table_follows():
+    empty = block_to_md(MdBlock(type="image", alt="photo", media_name=None), "markdown")
+    assert empty == ""
+    pictured = block_to_md(
+        MdBlock(type="image", alt="chart", media_name="p.png", table="| a |\n| --- |\n| 1 |\n"),
+        "markdown",
+    )
+    assert pictured.startswith("![chart](media/p.png)")
+    assert "| a |" in pictured
+    table_only = block_to_md(
+        MdBlock(type="image", alt="chart", media_name=None, table="| a |\n| --- |\n| 1 |\n"),
+        "markdown",
+    )
+    assert "![" not in table_only
+    assert "| a |" in table_only
+    assert block_to_md(MdBlock(type="image", alt="x", media_name="p.png", table="| a |"), "outline") == ""
 
 
 def test_output_truncate():

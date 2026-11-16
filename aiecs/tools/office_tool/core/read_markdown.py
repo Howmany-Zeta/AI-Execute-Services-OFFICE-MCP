@@ -27,6 +27,8 @@ class MdBlock:
     rows: list[list[str]] | None = None
     alt: str = ""
     media_name: str | None = None
+    table: str | None = None
+    media_key: tuple | None = None
     runs: list[dict[str, Any]] | None = None
 
 
@@ -263,8 +265,12 @@ def block_to_md(block: MdBlock, fmt: str) -> str:
     if block.type == "table":
         return _table_md(block.rows or [])
     if block.type == "image":
-        target = f"media/{block.media_name}" if block.media_name else ""
-        return f"![{block.alt}]({target})"
+        parts: list[str] = []
+        if block.media_name:
+            parts.append(f"![{block.alt}](media/{block.media_name})")
+        if block.table:
+            parts.append(block.table.rstrip("\n"))
+        return "\n\n".join(parts)
     return block.text
 
 

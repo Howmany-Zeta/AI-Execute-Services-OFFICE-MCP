@@ -339,8 +339,9 @@ def shape_kind(shape: dict[str, Any]) -> str:
         return "connector"
     if shape.get("is_picture") or cls in {"image", "picture", "pic"}:
         return "picture"
-    if shape.get("is_chart") or shape.get("is_table") or shape.get("is_ole") or cls in {
-        "chart",
+    if shape.get("is_chart") or cls == "chart":
+        return "chart"
+    if shape.get("is_table") or shape.get("is_ole") or cls in {
         "table",
         "ole",
         "oleobject",

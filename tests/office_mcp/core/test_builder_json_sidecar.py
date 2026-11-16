@@ -7,6 +7,8 @@ import json
 import zipfile
 from xml.etree.ElementTree import Element, SubElement, tostring
 
+import pytest
+
 from aiecs.tools.office_tool.core.builder_json_sidecar import (
     SIDECAR_MARK_END,
     SIDECAR_MARK_START,
@@ -44,9 +46,32 @@ def test_pdf_script_still_skips_createfile_txt():
     assert 'SaveFile("docx"' in script
 
 
-def test_word_script_still_uses_createfile_txt():
+def test_word_script_writes_chunked_docx_sidecar():
     script = build_sidecar_extract_script("https://x/doc.docx", "docx", "var jsonStr = '{}';")
-    assert 'CreateFile("txt")' in script
+    assert SIDECAR_MARK_START in script
+    assert SIDECAR_MARK_END in script
+    assert 'SaveFile("docx"' in script
+    assert "substring" in script
+    assert "4000" in script
+    assert 'CreateFile("txt")' not in script
+    assert "jsonStr" in script
+    assert "{'sections'" not in script
+    assert '{"sections"' not in script.split("try {", 1)[-1].split("} catch", 1)[0]
+
+
+def test_parse_accepts_sections_only():
+    parsed = _parse_sidecar_json_text('{"sections": [], "footnotes": []}')
+    assert parsed["sections"] == []
+    assert parsed["footnotes"] == []
+
+
+def test_sections_not_array_is_not_empty_sidecar():
+    import json
+
+    with pytest.raises(json.JSONDecodeError) as caught:
+        _parse_sidecar_json_text('{"sections": "nope"}')
+    assert "Empty sidecar" not in str(caught.value)
+    assert "sections" in str(caught.value).lower()
 
 
 def test_xlsx_script_skips_createfile_txt():
@@ -86,6 +111,35 @@ def test_xlsx_zip_hex_sidecar_roundtrip():
     text = _sidecar_bytes_to_text(_xlsx_with_text("prefix " + marked + " suffix"))
     parsed = _parse_sidecar_json_text(text)
     assert parsed["sheets"][0]["name"] == "品牌"
+
+
+def _docx_with_text(text: str) -> bytes:
+    w_t = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"
+    root = Element("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document")
+    body = SubElement(root, "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}body")
+    para = SubElement(body, "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p")
+    run = SubElement(para, "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}r")
+    for i in range(0, len(text), 4000):
+        node = SubElement(run, w_t)
+        node.text = text[i:i + 4000]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", tostring(root, encoding="unicode"))
+        zf.writestr("[Content_Types].xml", "<Types/>")
+    return buf.getvalue()
+
+
+def test_docx_zip_hex_sidecar_roundtrip_chunks():
+    body = {"sections": [{"body": [{"class": "paragraph", "text": "正文"}]}], "footnotes": []}
+    raw = json.dumps(body, ensure_ascii=False)
+    hex_body = raw.encode("utf-8").hex()
+    assert len(hex_body) > 10
+    marked = SIDECAR_MARK_START + hex_body + SIDECAR_MARK_END
+    prefix = "文档自己的段落"
+    text = _sidecar_bytes_to_text(_docx_with_text(prefix + marked))
+    parsed = _parse_sidecar_json_text(text)
+    assert parsed["sections"][0]["body"][0]["text"] == "正文"
+    assert prefix not in json.dumps(parsed)
 
 
 def test_pptx_zip_hex_sidecar_roundtrip():

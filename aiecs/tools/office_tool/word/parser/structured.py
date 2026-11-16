@@ -319,8 +319,7 @@ function extractDrawingOrShape(el) {
   var cls = _str(_safeCall(el, "GetClassType")).toLowerCase();
   var isImage = cls === "image" || cls === "pic" || cls === "picture" || !!_safeCall(el, "GetImage");
   if (isImage) {
-    var alt = _str(_safeCall(el, "GetTitle") || _safeCall(el, "GetDesc") || _safeCall(el, "GetAltText") || "image");
-    return { class: "image", alt: alt, text: alt, page_breaks: 0 };
+    return null;
   }
   var text = "";
   var content = _safeCall(el, "GetDocContent");
@@ -744,6 +743,9 @@ def normalize_word_structured(raw: dict[str, Any] | None) -> dict[str, Any]:
             breaks = _page_breaks(item)
             item_page = page
             if kind == "image":
+                if not item.get("rel_id"):
+                    page += breaks
+                    continue
                 alt = sanitize_text(item.get("alt") or item.get("text") or "image", trim_edges=True) or "image"
                 elements.append({"type": "image", "page": item_page, "alt": alt, "text": alt})
                 last_body_page = item_page

@@ -104,10 +104,6 @@ def create_app_lifespan(mcp_app_lifespan):
 
                     await initialize_redis_client()
                     logger.info("Redis client initialized successfully for caching")
-                    from aiecs.tools.office_tool.core.parse_worker import start_parse_worker
-
-                    start_parse_worker()
-                    logger.info("Parse job worker started")
                 except Exception as e:
                     logger.error(f"Redis client initialization failed: {e}")
                     logger.warning("Server will continue with LRU cache only (degraded performance)")
@@ -135,10 +131,8 @@ def create_app_lifespan(mcp_app_lifespan):
             # Shutdown
             logger.info("Shutting down MCP server...")
             try:
-                from aiecs.tools.office_tool.core.parse_worker import stop_parse_worker
                 from aiecs.infrastructure.persistence import close_redis_client
 
-                await stop_parse_worker()
                 await close_redis_client()
                 logger.info("Redis client closed")
             except Exception as e:

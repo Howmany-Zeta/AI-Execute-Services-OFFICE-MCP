@@ -113,6 +113,57 @@ def test_xlsx_zip_hex_sidecar_roundtrip():
     assert parsed["sheets"][0]["name"] == "品牌"
 
 
+def _xlsx_sidecar_column_a(chunks: list[str], noise: str) -> bytes:
+    """Column A holds sidecar chunks. Shared strings insert noise between those chunks."""
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    pkg_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    sst = Element(f"{{{ns}}}sst")
+    strings = [chunks[0], noise, chunks[1]]
+    for text in strings:
+        si = SubElement(sst, f"{{{ns}}}si")
+        node = SubElement(si, f"{{{ns}}}t")
+        node.text = text
+    workbook = Element(f"{{{ns}}}workbook")
+    sheets = SubElement(workbook, f"{{{ns}}}sheets")
+    SubElement(sheets, f"{{{ns}}}sheet", {"name": "原表", "sheetId": "1", f"{{{rel_ns}}}id": "rId1"})
+    SubElement(sheets, f"{{{ns}}}sheet", {"name": "_office_sidecar", "sheetId": "2", f"{{{rel_ns}}}id": "rId2"})
+    rels = Element(f"{{{pkg_ns}}}Relationships")
+    SubElement(rels, f"{{{pkg_ns}}}Relationship", {"Id": "rId1", "Target": "worksheets/sheet1.xml"})
+    SubElement(rels, f"{{{pkg_ns}}}Relationship", {"Id": "rId2", "Target": "worksheets/sheet2.xml"})
+    sheet = Element(f"{{{ns}}}worksheet")
+    data = SubElement(sheet, f"{{{ns}}}sheetData")
+    row1 = SubElement(data, f"{{{ns}}}row", {"r": "1"})
+    a1 = SubElement(row1, f"{{{ns}}}c", {"r": "A1", "t": "s"})
+    SubElement(a1, f"{{{ns}}}v").text = "0"
+    b1 = SubElement(row1, f"{{{ns}}}c", {"r": "B1", "t": "s"})
+    SubElement(b1, f"{{{ns}}}v").text = "1"
+    row2 = SubElement(data, f"{{{ns}}}row", {"r": "2"})
+    a2 = SubElement(row2, f"{{{ns}}}c", {"r": "A2", "t": "s"})
+    SubElement(a2, f"{{{ns}}}v").text = "2"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("xl/sharedStrings.xml", tostring(sst, encoding="unicode"))
+        zf.writestr("xl/workbook.xml", tostring(workbook, encoding="unicode"))
+        zf.writestr("xl/_rels/workbook.xml.rels", tostring(rels, encoding="unicode"))
+        zf.writestr("xl/worksheets/sheet2.xml", tostring(sheet, encoding="unicode"))
+        zf.writestr("[Content_Types].xml", "<Types/>")
+    return buf.getvalue()
+
+
+def test_xlsx_sidecar_ignores_shared_strings_between_chunks():
+    body = {"sheets": [{"sheet_index": 0, "name": "线上定量问卷配额"}]}
+    hex_body = json.dumps(body, ensure_ascii=False).encode("utf-8").hex()
+    split = len(hex_body) // 2
+    chunks = [
+        SIDECAR_MARK_START + hex_body[:split],
+        hex_body[split:] + SIDECAR_MARK_END,
+    ]
+    text = _sidecar_bytes_to_text(_xlsx_sidecar_column_a(chunks, "板块分析指标A"))
+    parsed = _parse_sidecar_json_text(text)
+    assert parsed["sheets"][0]["name"] == "线上定量问卷配额"
+
+
 def _docx_with_text(text: str) -> bytes:
     w_t = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"
     root = Element("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document")

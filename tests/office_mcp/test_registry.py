@@ -10,9 +10,9 @@ from aiecs.tools.office_tool.registry import (
     tool_count,
 )
 
-# M6 milestone counts (FINAL)
-M6_CANONICAL = 25
-M6_HANDLERS = 29
+# M6 milestone counts (FINAL). Parse jobs are not registered.
+M6_CANONICAL = 23
+M6_HANDLERS = 27
 
 LEGACY_TOOL_NAMES = {
     "office_read_document",
@@ -43,7 +43,6 @@ CATEGORY_PREFIXES = {
     "presentation": "[Presentation]",
     "spreadsheet": "[Spreadsheet]",
     "pdf": "[PDF]",
-    "parse": "[Parse]",
 }
 
 PRESENTATION_TOOL_NAMES = {
@@ -95,7 +94,7 @@ PARSE_TOOL_NAMES = {
 
 
 class TestRegistryM6:
-    """M6 + ADR-048: 25 canonical (pdf×5 + parse×2); 29 handlers."""
+    """M6: 23 canonical (pdf×5); 27 handlers. Parse tools are retired."""
 
     def test_module_lists(self):
         assert len(CANONICAL_MODULES) == M6_CANONICAL
@@ -124,9 +123,11 @@ class TestRegistryM6:
         assert PDF_TOOL_NAMES <= names
         assert "office_apply_template_pdf" not in names
 
-    def test_parse_tools_in_collect(self):
+    def test_parse_tools_not_registered(self):
         names = {t["name"] for t in collect_office_tools()}
-        assert PARSE_TOOL_NAMES <= names
+        handlers = set(get_handlers().keys())
+        assert names.isdisjoint(PARSE_TOOL_NAMES)
+        assert handlers.isdisjoint(PARSE_TOOL_NAMES)
 
     def test_spreadsheet_tools_in_collect_m6(self):
         """ST-057: spreadsheet×5 canonical tools in M6 registry 23/27."""
@@ -156,8 +157,8 @@ class TestRegistryM6:
             assert tools[name].startswith("[PDF]"), name
 
     def test_final_counts(self):
-        assert len(collect_office_tools()) == 25
-        assert len(get_handlers()) == 29
+        assert len(collect_office_tools()) == 23
+        assert len(get_handlers()) == 27
 
     def test_registry_caches_handlers(self):
         first = get_handlers()

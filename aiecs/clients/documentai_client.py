@@ -105,7 +105,11 @@ class DocumentAIClient:
             if isinstance(e, gexc.InvalidArgument) or _is_online_limit_error(e):
                 raise DocumentAIOnlineLimitError(str(e)) from e
             raise DocumentAIError(str(e)) from e
-        return self._document_to_dict(result.document)
+        document = self._document_to_dict(result.document)
+        from aiecs.clients.token_ledger import record_document_ai_usage
+
+        await record_document_ai_usage(document)
+        return document
 
     async def submit_pdf_batch(self, gcs_uri: str, output_prefix: str) -> str:
         if not self.cfg.is_configured():
@@ -162,26 +166,33 @@ class DocumentAIClient:
         from aiecs.tools.office_tool.core.storage import download_object_bytes, list_objects_under_prefix
 
         uris = [u for u in await list_objects_under_prefix(output_prefix) if u.lower().endswith(".json")]
+        document: dict[str, Any]
         if not uris:
-            return {"documentLayout": {"blocks": []}}
-        merged_blocks: list[Any] = []
-        text_parts: list[str] = []
-        last: dict[str, Any] = {}
-        for uri in uris:
-            raw = await download_object_bytes(uri, 80 * 1024 * 1024)
-            doc = json.loads(raw.decode("utf-8"))
-            if not isinstance(doc, dict):
-                continue
-            last = doc
-            layout = doc.get("documentLayout") or doc.get("document_layout") or {}
-            merged_blocks.extend(layout.get("blocks") or [])
-            if doc.get("text"):
-                text_parts.append(str(doc["text"]))
-        if merged_blocks:
-            return {"documentLayout": {"blocks": merged_blocks}}
-        if text_parts:
-            return {"text": "\n".join(text_parts)}
-        return last
+            document = {"documentLayout": {"blocks": []}}
+        else:
+            merged_blocks: list[Any] = []
+            text_parts: list[str] = []
+            last: dict[str, Any] = {}
+            for uri in uris:
+                raw = await download_object_bytes(uri, 80 * 1024 * 1024)
+                doc = json.loads(raw.decode("utf-8"))
+                if not isinstance(doc, dict):
+                    continue
+                last = doc
+                layout = doc.get("documentLayout") or doc.get("document_layout") or {}
+                merged_blocks.extend(layout.get("blocks") or [])
+                if doc.get("text"):
+                    text_parts.append(str(doc["text"]))
+            if merged_blocks:
+                document = {"documentLayout": {"blocks": merged_blocks}}
+            elif text_parts:
+                document = {"text": "\n".join(text_parts)}
+            else:
+                document = last
+        from aiecs.clients.token_ledger import record_document_ai_usage
+
+        await record_document_ai_usage(document)
+        return document
 
 
 @lru_cache()

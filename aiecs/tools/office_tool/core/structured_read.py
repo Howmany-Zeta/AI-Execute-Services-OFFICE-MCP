@@ -393,6 +393,21 @@ def layout_to_md_elements(document: dict[str, Any] | None) -> tuple[list[dict[st
     return elements, has_start
 
 
+# Document AI online rejects a PDF above this page count. The processor
+# currently says 30; a later 400 is only the fallback when this count is wrong.
+ONLINE_PAGE_CAP = 30
+
+
+def pdf_page_count(data: bytes) -> int | None:
+    """Page count from the PDF bytes. None when the file cannot be read."""
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(io.BytesIO(data)).pages)
+    except Exception:
+        return estimate_pdf_pages(data)
+
+
 def extract_pdf_subset(data: bytes, page_indexes_0: list[int]) -> bytes:
     from pypdf import PdfReader, PdfWriter
 
@@ -406,6 +421,131 @@ def extract_pdf_subset(data: bytes, page_indexes_0: list[int]) -> bytes:
     return buf.getvalue()
 
 
+def _md_pages_from_layout(document: dict[str, Any], *, index_base: int) -> list:
+    """One online Document AI layout → markdown pages. pageStart is 1-based in the submitted PDF."""
+    from aiecs.tools.office_tool.core.read_markdown import MdPage, element_to_block
+
+    elements, has_start = layout_to_md_elements(document)
+    if not has_start:
+        blocks = []
+        for element in elements:
+            block = element_to_block(element)
+            if block:
+                blocks.append(block)
+        return [MdPage(page=None, blocks=blocks, show_marker=False)]
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for element in elements:
+        k = element.get("page")
+        if isinstance(k, int) and k >= 1:
+            by_page.setdefault(index_base + k - 1, []).append(element)
+    result = []
+    for n in sorted(by_page):
+        blocks = []
+        for element in by_page[n]:
+            block = element_to_block(element)
+            if block:
+                blocks.append(block)
+        result.append(MdPage(page=n, blocks=blocks))
+    return result or [MdPage(page=index_base, blocks=[])]
+
+
+def _layout_pages_for_indexes(document: dict[str, Any], indexes_0: list[int]) -> list:
+    """Map one online response onto the source pages that were submitted, in order."""
+    from aiecs.tools.office_tool.core.read_markdown import MdPage, element_to_block
+
+    elements, has_start = layout_to_md_elements(document)
+    if not has_start or not indexes_0:
+        return _md_pages_from_layout(document, index_base=(indexes_0[0] + 1) if indexes_0 else 1)
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for element in elements:
+        k = element.get("page")
+        if isinstance(k, int) and 1 <= k <= len(indexes_0):
+            by_page.setdefault(indexes_0[k - 1] + 1, []).append(element)
+    result = []
+    for n in sorted(by_page):
+        blocks = []
+        for element in by_page[n]:
+            block = element_to_block(element)
+            if block:
+                blocks.append(block)
+        result.append(MdPage(page=n, blocks=blocks))
+    return result or [MdPage(page=indexes_0[0] + 1, blocks=[])]
+
+
+def _is_err(result: Any) -> bool:
+    return isinstance(result, dict) and bool(result.get("isError"))
+
+
+async def _submit_online_indexes(
+    data: bytes,
+    indexes_0: list[int],
+    *,
+    payload: bytes | None = None,
+) -> dict[str, Any] | list:
+    """One online call for these source pages. A page-limit 400 splits this piece and retries."""
+    if not indexes_0 and payload is None:
+        return []
+    raw = payload if payload is not None else extract_pdf_subset(data, indexes_0)
+    try:
+        document = await get_documentai_client().process_pdf_online(raw_bytes=raw)
+    except DocumentAIOnlineLimitError as exc:
+        if len(indexes_0) <= 1:
+            return err(str(exc))
+        mid = len(indexes_0) // 2
+        logger.warning(
+            "Document AI online page limit on %s pages; splitting",
+            len(indexes_0),
+        )
+        left = await _submit_online_indexes(data, indexes_0[:mid])
+        if _is_err(left):
+            return left
+        right = await _submit_online_indexes(data, indexes_0[mid:])
+        if _is_err(right):
+            return right
+        return [*left, *right]
+    except DocumentAIError as exc:
+        return err(str(exc))
+    except Exception as exc:
+        logger.exception("PDF reading-line Document AI failed")
+        return err(str(exc))
+    return _layout_pages_for_indexes(document, indexes_0)
+
+
+async def _pdf_online_once(data: bytes, page_range: tuple[int, int] | None) -> dict[str, Any] | list:
+    """Document AI online for this PDF or caller page_range. No batch retry.
+
+    At most ONLINE_PAGE_CAP source pages go out in one call. A smaller file is
+    submitted whole. A caller page_range is split only inside that range.
+    """
+    from aiecs.config import get_documentai_config
+
+    if not get_documentai_config().is_configured():
+        return err("DOCUMENT_AI_PROJECT and DOCUMENT_AI_PROCESSOR_ID are required")
+    count = pdf_page_count(data)
+    if page_range is None:
+        if not count or count <= ONLINE_PAGE_CAP:
+            if not count:
+                return await _submit_online_indexes(data, [], payload=data)
+            return await _submit_online_indexes(data, list(range(count)), payload=data)
+        indexes = list(range(count))
+    else:
+        start, end = page_range
+        if count is not None:
+            end = min(end, count)
+        if end < start:
+            from aiecs.tools.office_tool.core.read_markdown import MdPage
+
+            return [MdPage(page=start, blocks=[])]
+        indexes = list(range(start - 1, end))
+    pages: list = []
+    for offset in range(0, len(indexes), ONLINE_PAGE_CAP):
+        piece = await _submit_online_indexes(data, indexes[offset:offset + ONLINE_PAGE_CAP])
+        if _is_err(piece):
+            return piece
+        pages.extend(piece)
+    return pages
+
+
 async def read_pdf_markdown(
     *,
     source_path: str | None,
@@ -417,7 +557,7 @@ async def read_pdf_markdown(
     page_range: tuple[int, int] | None,
     max_pages: int,
 ) -> dict[str, Any] | list:
-    """DS-first per-page Markdown. Short pages go to Document AI online only."""
+    """DS-first per-page Markdown. Sidecar failure and short pages use Document AI online."""
     from aiecs.config import get_documentai_config
     from aiecs.tools.office_tool.core.read_markdown import MdPage, element_to_block, page_visible_chars, pdf_page_to_blocks
 
@@ -430,7 +570,8 @@ async def read_pdf_markdown(
         fetch_url=fetch_url,
     )
     if sidecar_err:
-        return err(sidecar_err)
+        logger.warning("PDF sidecar failed; Document AI online once: %s", sidecar_err)
+        return await _pdf_online_once(data, page_range)
     pages = parse_document_json(parsed or {})
     if page_range:
         start, end = page_range
@@ -452,6 +593,7 @@ async def read_pdf_markdown(
             readable_indexes.add(int(page.get("page_index", 0)))
 
     dai_by_page: dict[int, list[dict[str, Any]]] = {}
+    dai_ready: dict[int, MdPage] = {}
     dai_unmarked: list[dict[str, Any]] = []
 
     if short:
@@ -459,28 +601,42 @@ async def read_pdf_markdown(
         if not dai_cfg.is_configured():
             return err("DOCUMENT_AI_PROJECT and DOCUMENT_AI_PROCESSOR_ID are required")
         short_indexes = [int(p.get("page_index", 0)) for p in short]
-        if len(short) == len(in_range):
-            subset = data
+        if len(short) > ONLINE_PAGE_CAP:
+            covered: list = []
+            for offset in range(0, len(short_indexes), ONLINE_PAGE_CAP):
+                piece = await _submit_online_indexes(
+                    data, short_indexes[offset:offset + ONLINE_PAGE_CAP]
+                )
+                if _is_err(piece):
+                    return piece
+                covered.extend(piece)
+            for md_page in covered:
+                if md_page.page is None:
+                    continue
+                dai_ready[md_page.page] = md_page
         else:
-            subset = extract_pdf_subset(data, short_indexes)
-        try:
-            document = await get_documentai_client().process_pdf_online(raw_bytes=subset)
-        except DocumentAIError as exc:
-            return err(str(exc))
-        except Exception as exc:
-            logger.exception("PDF reading-line Document AI failed")
-            return err(str(exc))
-        elements, has_start = layout_to_md_elements(document)
-        if len(short) == 1 and not has_start:
-            dai_by_page[short_indexes[0] + 1] = elements
-        elif has_start:
-            for element in elements:
-                k = element.get("page")
-                if isinstance(k, int) and 1 <= k <= len(short):
-                    orig = short_indexes[k - 1] + 1
-                    dai_by_page.setdefault(orig, []).append({**element, "page": orig})
-        else:
-            dai_unmarked = elements
+            if len(short) == len(in_range):
+                subset = data
+            else:
+                subset = extract_pdf_subset(data, short_indexes)
+            try:
+                document = await get_documentai_client().process_pdf_online(raw_bytes=subset)
+            except DocumentAIError as exc:
+                return err(str(exc))
+            except Exception as exc:
+                logger.exception("PDF reading-line Document AI failed")
+                return err(str(exc))
+            elements, has_start = layout_to_md_elements(document)
+            if len(short) == 1 and not has_start:
+                dai_by_page[short_indexes[0] + 1] = elements
+            elif has_start:
+                for element in elements:
+                    k = element.get("page")
+                    if isinstance(k, int) and 1 <= k <= len(short):
+                        orig = short_indexes[k - 1] + 1
+                        dai_by_page.setdefault(orig, []).append({**element, "page": orig})
+            else:
+                dai_unmarked = elements
 
     result: list[MdPage] = []
     unmarked_emitted = False
@@ -489,6 +645,9 @@ async def read_pdf_markdown(
         n = index + 1
         if index in readable_indexes:
             result.append(MdPage(page=n, blocks=pdf_page_to_blocks(page)))
+            continue
+        if n in dai_ready:
+            result.append(dai_ready[n])
             continue
         if dai_unmarked and not unmarked_emitted:
             blocks = []

@@ -275,6 +275,182 @@ def io_bytes(data: bytes):
 
 
 @pytest.mark.asyncio
+async def test_sidecar_failure_calls_document_ai_online_once():
+    layout = {"documentLayout": {"blocks": [{
+        "pageSpan": {"pageStart": 1},
+        "textBlock": {"type": "paragraph", "text": "ocr from the scan"},
+    }]}}
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(return_value=layout)
+    data = _two_page_pdf()
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert not result.get("isError"), result.get("text")
+    assert dai.process_pdf_online.await_count == 1
+    assert dai.process_pdf_online.await_args.kwargs["raw_bytes"] == data
+    batch.assert_not_called()
+    assert "ocr from the scan" in result["markdown"]
+    assert "[Page 1]" in result["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_sidecar_failure_does_not_retry_batch_when_online_rejects():
+    from aiecs.clients.documentai_client import DocumentAIOnlineLimitError
+
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(side_effect=DocumentAIOnlineLimitError("30 pages"))
+    data = _two_page_pdf()
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert result.get("isError") is True
+    assert dai.process_pdf_online.await_count == 2
+    batch.assert_not_called()
+
+
+def _n_page_pdf(count: int) -> bytes:
+    from io import BytesIO
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(count):
+        writer.add_blank_page(200, 200)
+    buf = BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def _layout_for_subset(raw_bytes: bytes) -> dict:
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    count = len(PdfReader(BytesIO(raw_bytes)).pages)
+    return {"documentLayout": {"blocks": [
+        {
+            "pageSpan": {"pageStart": i},
+            "textBlock": {"type": "paragraph", "text": f"ocr-{i}"},
+        }
+        for i in range(1, count + 1)
+    ]}}
+
+
+@pytest.mark.asyncio
+async def test_sidecar_failure_splits_above_online_page_cap():
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(side_effect=lambda **kwargs: _layout_for_subset(kwargs["raw_bytes"]))
+    data = _n_page_pdf(31)
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert not result.get("isError"), result.get("text")
+    assert dai.process_pdf_online.await_count == 2
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    sizes = [
+        len(PdfReader(BytesIO(call.kwargs["raw_bytes"])).pages)
+        for call in dai.process_pdf_online.await_args_list
+    ]
+    assert sizes == [30, 1]
+    assert "[Page 1]" in result["markdown"]
+    assert "[Page 31]" in result["markdown"]
+    batch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_page_range_is_split_only_inside_the_requested_span():
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(side_effect=lambda **kwargs: _layout_for_subset(kwargs["raw_bytes"]))
+    data = _n_page_pdf(50)
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5], cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(
+            source_path="gs://b/doc.pdf",
+            format="markdown",
+            options={"page_range": [1, 40]},
+        )
+    assert not result.get("isError"), result.get("text")
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    sizes = [
+        len(PdfReader(BytesIO(call.kwargs["raw_bytes"])).pages)
+        for call in dai.process_pdf_online.await_args_list
+    ]
+    assert sizes == [30, 10]
+    assert "[Page 1]" in result["markdown"]
+    assert "[Page 31]" in result["markdown"]
+    assert "[Page 41]" not in result["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_page_limit_error_splits_the_rejected_piece():
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    from aiecs.clients.documentai_client import DocumentAIOnlineLimitError
+
+    async def _call(*, raw_bytes, **_kwargs):
+        count = len(PdfReader(BytesIO(raw_bytes)).pages)
+        if count > 2:
+            raise DocumentAIOnlineLimitError("30 got more")
+        return _layout_for_subset(raw_bytes)
+
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(side_effect=_call)
+    data = _n_page_pdf(4)
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert not result.get("isError"), result.get("text")
+    assert dai.process_pdf_online.await_count == 3
+    assert "[Page 1]" in result["markdown"]
+    assert "[Page 4]" in result["markdown"]
+    batch.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_short_page_without_dai_is_error():
     sidecar = {"pages": [{"page_index": 0, "blocks": [{"type": "paragraph", "text": SHORT}]}]}
     data = _two_page_pdf()

@@ -83,10 +83,95 @@ def _pptx_plain_text(data: bytes) -> str:
     return "".join(parts)
 
 
+_SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_SIDECAR_SHEET_NAME = "_office_sidecar"
+
+
+def _shared_string_table(zf: zipfile.ZipFile) -> list[str]:
+    name = next((item for item in zf.namelist() if item.endswith("sharedStrings.xml")), None)
+    if not name:
+        return []
+    try:
+        root = ET.fromstring(zf.read(name))
+    except ET.ParseError:
+        return []
+    tag_t = f"{{{_SS_NS}}}t"
+    return [
+        "".join(node.text or "" for node in si.iter(tag_t))
+        for si in root.iter(f"{{{_SS_NS}}}si")
+    ]
+
+
+def _column_letters(ref: str) -> str:
+    return "".join(ch for ch in ref if ch.isalpha()).upper()
+
+
+def _row_number(ref: str) -> int:
+    digits = "".join(ch for ch in ref if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _xlsx_cell_text(cell: ET.Element, strings: list[str]) -> str:
+    value = cell.find(f"{{{_SS_NS}}}v")
+    kind = cell.attrib.get("t")
+    if kind == "s" and value is not None and value.text and value.text.isdigit():
+        index = int(value.text)
+        if 0 <= index < len(strings):
+            return strings[index]
+        return ""
+    if kind == "inlineStr":
+        return "".join(node.text or "" for node in cell.iter(f"{{{_SS_NS}}}t"))
+    if value is not None and value.text:
+        return value.text
+    return ""
+
+
+def _office_sidecar_column_a(zf: zipfile.ZipFile) -> str | None:
+    """Sidecar hex lives in column A. Other columns on that sheet are original cell text."""
+    if "xl/workbook.xml" not in zf.namelist() or "xl/_rels/workbook.xml.rels" not in zf.namelist():
+        return None
+    try:
+        workbook = ET.fromstring(zf.read("xl/workbook.xml"))
+        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    except ET.ParseError:
+        return None
+    rel_id = None
+    for sheet in workbook.iter(f"{{{_SS_NS}}}sheet"):
+        if sheet.attrib.get("name") == _SIDECAR_SHEET_NAME:
+            rel_id = sheet.attrib.get(f"{{{_OFFICE_REL_NS}}}id")
+            break
+    if not rel_id:
+        return None
+    target = next((rel.attrib.get("Target") for rel in rels if rel.attrib.get("Id") == rel_id), None)
+    if not target:
+        return None
+    target = target.lstrip("/")
+    path = target if target.startswith("xl/") else f"xl/{target}"
+    if path not in zf.namelist():
+        return None
+    try:
+        root = ET.fromstring(zf.read(path))
+    except ET.ParseError:
+        return None
+    strings = _shared_string_table(zf)
+    cells: list[tuple[int, str]] = []
+    for cell in root.iter(f"{{{_SS_NS}}}c"):
+        ref = cell.attrib.get("r") or ""
+        if _column_letters(ref) != "A":
+            continue
+        cells.append((_row_number(ref), _xlsx_cell_text(cell, strings)))
+    cells.sort(key=lambda item: item[0])
+    return "".join(text for _, text in cells)
+
+
 def _xlsx_plain_text(data: bytes) -> str:
-    """Prefer sharedStrings; stop once the sidecar mark is present."""
+    """Read _office_sidecar column A. Fall back to shared strings when that sheet is absent."""
     parts: list[str] = []
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        column_a = _office_sidecar_column_a(zf)
+        if column_a and SIDECAR_MARK_START in column_a:
+            return column_a
         names = zf.namelist()
         preferred = [name for name in names if name.endswith("sharedStrings.xml")]
         rest = [
@@ -300,7 +385,7 @@ def build_sidecar_extract_script(
                 "var sidecarWs = null;",
                 "try { sidecarWs = Api.GetSheet(sidecarCount); } catch (eGet) { sidecarWs = null; }",
                 "if (!sidecarWs) { try { sidecarWs = Api.GetActiveSheet(); } catch (eAct) { sidecarWs = null; } }",
-                'try { if (sidecarWs && sidecarWs.SetName) sidecarWs.SetName("_office_sidecar"); } catch (eName) {}',
+                f'try {{ if (sidecarWs && sidecarWs.SetName) sidecarWs.SetName("{_SIDECAR_SHEET_NAME}"); }} catch (eName) {{}}',
                 "var _chunk = 8000;",
                 "var _row = 0;",
                 "if (sidecarWs) {",

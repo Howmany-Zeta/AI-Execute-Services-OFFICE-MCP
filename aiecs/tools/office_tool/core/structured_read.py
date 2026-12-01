@@ -7,6 +7,7 @@ PDF: Document AI online, then batch, then PDF_PAGE_EXTRACT_BODY, then isError.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import uuid
@@ -398,20 +399,11 @@ def layout_to_md_elements(document: dict[str, Any] | None) -> tuple[list[dict[st
 ONLINE_PAGE_CAP = 30
 
 
-def pdf_page_count(data: bytes) -> int | None:
-    """Page count from the PDF bytes. None when the file cannot be read."""
-    try:
-        from pypdf import PdfReader
-
-        return len(PdfReader(io.BytesIO(data)).pages)
-    except Exception:
-        return estimate_pdf_pages(data)
-
-
 def extract_pdf_subset(data: bytes, page_indexes_0: list[int]) -> bytes:
+    """Slice pages. strict so a broken xref fails instead of repairing for hours."""
     from pypdf import PdfReader, PdfWriter
 
-    reader = PdfReader(io.BytesIO(data))
+    reader = PdfReader(io.BytesIO(data), strict=True)
     writer = PdfWriter()
     for index in page_indexes_0:
         if 0 <= index < len(reader.pages):
@@ -419,6 +411,14 @@ def extract_pdf_subset(data: bytes, page_indexes_0: list[int]) -> bytes:
     buf = io.BytesIO()
     writer.write(buf)
     return buf.getvalue()
+
+
+async def _subset_or_err(data: bytes, indexes_0: list[int]) -> bytes | dict[str, Any]:
+    try:
+        return await asyncio.to_thread(extract_pdf_subset, data, indexes_0)
+    except Exception as exc:
+        logger.warning("PDF page split failed: %s", exc)
+        return err("PDF could not be split for Document AI")
 
 
 def _md_pages_from_layout(document: dict[str, Any], *, index_base: int) -> list:
@@ -485,7 +485,12 @@ async def _submit_online_indexes(
     """One online call for these source pages. A page-limit 400 splits this piece and retries."""
     if not indexes_0 and payload is None:
         return []
-    raw = payload if payload is not None else extract_pdf_subset(data, indexes_0)
+    if payload is not None:
+        raw = payload
+    else:
+        raw = await _subset_or_err(data, indexes_0)
+        if _is_err(raw):
+            return raw
     try:
         document = await get_documentai_client().process_pdf_online(raw_bytes=raw)
     except DocumentAIOnlineLimitError as exc:
@@ -521,7 +526,7 @@ async def _pdf_online_once(data: bytes, page_range: tuple[int, int] | None) -> d
 
     if not get_documentai_config().is_configured():
         return err("DOCUMENT_AI_PROJECT and DOCUMENT_AI_PROCESSOR_ID are required")
-    count = pdf_page_count(data)
+    count = estimate_pdf_pages(data)
     if page_range is None:
         if not count or count <= ONLINE_PAGE_CAP:
             if not count:
@@ -618,7 +623,9 @@ async def read_pdf_markdown(
             if len(short) == len(in_range):
                 subset = data
             else:
-                subset = extract_pdf_subset(data, short_indexes)
+                subset = await _subset_or_err(data, short_indexes)
+                if _is_err(subset):
+                    return subset
             try:
                 document = await get_documentai_client().process_pdf_online(raw_bytes=subset)
             except DocumentAIError as exc:

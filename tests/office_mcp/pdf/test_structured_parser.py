@@ -451,6 +451,27 @@ async def test_page_limit_error_splits_the_rejected_piece():
 
 
 @pytest.mark.asyncio
+async def test_broken_xref_returns_without_repairing():
+    """A file that only looks like many pages must not enter PdfReader's repair loop."""
+    data = b"%PDF-1.4\n" + b"/Type /Page\n" * 31
+    dai = AsyncMock()
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert result.get("isError") is True
+    assert "could not be split" in result["text"]
+    dai.process_pdf_online.assert_not_called()
+    batch.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_short_page_without_dai_is_error():
     sidecar = {"pages": [{"page_index": 0, "blocks": [{"type": "paragraph", "text": SHORT}]}]}
     data = _two_page_pdf()

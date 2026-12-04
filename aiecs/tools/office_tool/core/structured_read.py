@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import re
 import uuid
 from typing import Any, Optional
 
@@ -397,6 +398,28 @@ def layout_to_md_elements(document: dict[str, Any] | None) -> tuple[list[dict[st
 # Document AI online rejects a PDF above this page count. The processor
 # currently says 30; a later 400 is only the fallback when this count is wrong.
 ONLINE_PAGE_CAP = 30
+_GOT_PAGES = re.compile(r"\bgot\s+(\d+)\b", re.IGNORECASE)
+
+
+def source_page_count(data: bytes) -> int | None:
+    """Real page count. strict reader sees object streams; a broken xref fails immediately."""
+    try:
+        from pypdf import PdfReader
+
+        count = len(PdfReader(io.BytesIO(data), strict=True).pages)
+    except Exception:
+        count = 0
+    if count > 0:
+        return count
+    return estimate_pdf_pages(data)
+
+
+def _reported_page_count(exc: BaseException) -> int | None:
+    match = _GOT_PAGES.search(str(exc))
+    if not match:
+        return None
+    got = int(match.group(1))
+    return got if got > 1 else None
 
 
 def extract_pdf_subset(data: bytes, page_indexes_0: list[int]) -> bytes:
@@ -476,13 +499,30 @@ def _is_err(result: Any) -> bool:
     return isinstance(result, dict) and bool(result.get("isError"))
 
 
+def _indexes_for_one_retry(
+    indexes_0: list[int],
+    payload: bytes | None,
+    exc: BaseException,
+) -> list[int]:
+    """Pages to submit after one page-limit rejection. Empty when there is nothing to cut."""
+    got = _reported_page_count(exc)
+    if payload is not None or not indexes_0:
+        indexes = list(range(got)) if got else list(indexes_0)
+    else:
+        indexes = list(indexes_0)
+    if len(indexes) <= 1:
+        return []
+    return indexes
+
+
 async def _submit_online_indexes(
     data: bytes,
     indexes_0: list[int],
     *,
     payload: bytes | None = None,
+    allow_page_split: bool = True,
 ) -> dict[str, Any] | list:
-    """One online call for these source pages. A page-limit 400 splits this piece and retries."""
+    """One online call for these source pages. A page-limit 400 may slice and retry once."""
     if not indexes_0 and payload is None:
         return []
     if payload is not None:
@@ -494,20 +534,21 @@ async def _submit_online_indexes(
     try:
         document = await get_documentai_client().process_pdf_online(raw_bytes=raw)
     except DocumentAIOnlineLimitError as exc:
-        if len(indexes_0) <= 1:
+        if not allow_page_split:
             return err(str(exc))
-        mid = len(indexes_0) // 2
-        logger.warning(
-            "Document AI online page limit on %s pages; splitting",
-            len(indexes_0),
+        indexes = _indexes_for_one_retry(indexes_0, payload, exc)
+        if not indexes:
+            return err(str(exc))
+        logger.warning("Document AI page limit on %s pages; splitting once", len(indexes))
+        if len(indexes) > ONLINE_PAGE_CAP:
+            return await _submit_page_chunks(data, indexes, allow_page_split=False)
+        mid = len(indexes) // 2
+        return await _submit_page_chunks(
+            data,
+            indexes,
+            allow_page_split=False,
+            chunk_size=mid,
         )
-        left = await _submit_online_indexes(data, indexes_0[:mid])
-        if _is_err(left):
-            return left
-        right = await _submit_online_indexes(data, indexes_0[mid:])
-        if _is_err(right):
-            return right
-        return [*left, *right]
     except DocumentAIError as exc:
         return err(str(exc))
     except Exception as exc:
@@ -526,7 +567,7 @@ async def _pdf_online_once(data: bytes, page_range: tuple[int, int] | None) -> d
 
     if not get_documentai_config().is_configured():
         return err("DOCUMENT_AI_PROJECT and DOCUMENT_AI_PROCESSOR_ID are required")
-    count = estimate_pdf_pages(data)
+    count = await asyncio.to_thread(source_page_count, data)
     if page_range is None:
         if not count or count <= ONLINE_PAGE_CAP:
             if not count:
@@ -542,9 +583,23 @@ async def _pdf_online_once(data: bytes, page_range: tuple[int, int] | None) -> d
 
             return [MdPage(page=start, blocks=[])]
         indexes = list(range(start - 1, end))
+    return await _submit_page_chunks(data, indexes)
+
+
+async def _submit_page_chunks(
+    data: bytes,
+    indexes: list[int],
+    *,
+    allow_page_split: bool = True,
+    chunk_size: int = ONLINE_PAGE_CAP,
+) -> dict[str, Any] | list:
     pages: list = []
-    for offset in range(0, len(indexes), ONLINE_PAGE_CAP):
-        piece = await _submit_online_indexes(data, indexes[offset:offset + ONLINE_PAGE_CAP])
+    for offset in range(0, len(indexes), chunk_size):
+        piece = await _submit_online_indexes(
+            data,
+            indexes[offset:offset + chunk_size],
+            allow_page_split=allow_page_split,
+        )
         if _is_err(piece):
             return piece
         pages.extend(piece)

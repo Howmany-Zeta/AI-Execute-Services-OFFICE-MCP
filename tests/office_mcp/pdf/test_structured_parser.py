@@ -451,6 +451,119 @@ async def test_page_limit_error_splits_the_rejected_piece():
 
 
 @pytest.mark.asyncio
+async def test_page_limit_slices_once_and_does_not_split_again():
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    from aiecs.clients.documentai_client import DocumentAIOnlineLimitError
+
+    async def _call(*, raw_bytes, **_kwargs):
+        count = len(PdfReader(BytesIO(raw_bytes)).pages)
+        if count > 3:
+            raise DocumentAIOnlineLimitError("30 got more")
+        return _layout_for_subset(raw_bytes)
+
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(side_effect=_call)
+    data = _n_page_pdf(8)
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert result.get("isError") is True
+    assert dai.process_pdf_online.await_count == 2
+    batch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_readable_pdf_splits_when_raw_page_markers_are_missing():
+    """Object-stream textbooks have no literal /Type /Page. The reader count still slices."""
+    data = _n_page_pdf(31)
+    dai = AsyncMock()
+    dai.process_pdf_online = AsyncMock(side_effect=lambda **kwargs: _layout_for_subset(kwargs["raw_bytes"]))
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    hidden = patch(
+        "aiecs.tools.office_tool.core.structured_read.estimate_pdf_pages",
+        return_value=None,
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg, hidden:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert not result.get("isError"), result.get("text")
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    sizes = [
+        len(PdfReader(BytesIO(call.kwargs["raw_bytes"])).pages)
+        for call in dai.process_pdf_online.await_args_list
+    ]
+    assert sizes == [30, 1]
+    assert "[Page 1]" in result["markdown"]
+    assert "[Page 31]" in result["markdown"]
+    batch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reported_page_count_splits_when_local_count_is_empty():
+    from aiecs.clients.documentai_client import DocumentAIOnlineLimitError
+
+    data = _n_page_pdf(31)
+    dai = AsyncMock()
+
+    async def _call(*, raw_bytes, **_kwargs):
+        from io import BytesIO
+
+        from pypdf import PdfReader
+
+        count = len(PdfReader(BytesIO(raw_bytes)).pages)
+        if count > 30:
+            raise DocumentAIOnlineLimitError('400 Document pages exceed the limit: 30 got 31 [reason: "PAGE_LIMIT_EXCEEDED"')
+        return _layout_for_subset(raw_bytes)
+
+    dai.process_pdf_online = AsyncMock(side_effect=_call)
+    cfg = patch("aiecs.config.get_documentai_config")
+    patches = _pdf_patches({"pages": []}, data, dai)
+    sidecar = patch(
+        "aiecs.tools.office_tool.core.structured_read.read_sidecar_json",
+        new_callable=AsyncMock,
+        return_value=(None, "Invalid sidecar JSON: Empty sidecar"),
+    )
+    unknown = patch(
+        "aiecs.tools.office_tool.core.structured_read.source_page_count",
+        return_value=None,
+    )
+    with patches[0], patches[1], patches[2], sidecar, patches[4], patches[5] as batch, cfg as dai_cfg, unknown:
+        dai_cfg.return_value.is_configured.return_value = True
+        result = await office_read_document(source_path="gs://b/doc.pdf", format="markdown")
+    assert not result.get("isError"), result.get("text")
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    sizes = [
+        len(PdfReader(BytesIO(call.kwargs["raw_bytes"])).pages)
+        for call in dai.process_pdf_online.await_args_list
+    ]
+    assert sizes == [31, 30, 1]
+    assert "[Page 31]" in result["markdown"]
+    batch.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_broken_xref_returns_without_repairing():
     """A file that only looks like many pages must not enter PdfReader's repair loop."""
     data = b"%PDF-1.4\n" + b"/Type /Page\n" * 31
